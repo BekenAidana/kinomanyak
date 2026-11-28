@@ -193,6 +193,8 @@ def run_set(client, model, effort, items, films, flow=pick) -> None:
             if not line.strip():
                 continue
             row = json.loads(line)
+            if row.get("model") != model:
+                continue  # строки другой модели, если параллельно идёт второй прогон
             rejected_total += len(row.get("rejected") or [])
             cut += len(row.get("violations") or [])
             if row.get("step") == "filters" and "filters" in row:

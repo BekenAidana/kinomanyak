@@ -263,8 +263,155 @@ def language_evidence(language: str, query: str, quote: str | None) -> bool:
     return bool(quote and quote_proves(language, query, quote)) or language_named(language, query)
 
 
+# --- А: числа и направления разбирает код ---
+# «до двух часов», «после 2020», «90-х», «ниже 50%» пишутся однозначно, а маленькая модель
+# путает направление («после 2020» → year_to 2020). Если код нашёл число с направлением —
+# верим коду; если в запросе нет ни одного числа этой группы — число модели выдумано.
+NUMBER_WORDS = {"полтора": 1.5, "полутора": 1.5, "одного": 1, "один": 1, "двух": 2, "два": 2,
+                "трех": 3, "три": 3, "четырех": 4, "бір жарым": 1.5, "екі жарым": 2.5,
+                "бір": 1, "екі": 2, "үш": 3, "one": 1, "two": 2, "three": 3}
+DURATION = re.compile(
+    r"(?<![\w.,])(\d+(?:[.,]\d)?|" + "|".join(sorted(NUMBER_WORDS, key=len, reverse=True))
+    + r")(\s+с\s+половиной)?\s*(минут\w*|мин\b|min\w*|час\w*|ч\b|hours?\b|сағат\w*)")
+# «не …» стоит раньше простых слов: «не меньше» — это min, а не max
+LOWER_WORDS = {"не короче": "min", "не меньше": "min", "не дольше": "max", "не длиннее": "max",
+               "не больше": "max", "не выше": "max", "не ниже": "min", "до": "max",
+               "меньше": "max", "короче": "max", "under": "max", "less": "max",
+               "shorter": "max", "within": "max", "up to": "max", "below": "max", "ниже": "max",
+               "максимум": "max", "от": "min", "больше": "min", "длиннее": "min",
+               "дольше": "min", "over": "min", "more": "min", "longer": "min",
+               "at least": "min", "above": "min", "выше": "min", "минимум": "min"}
+DIRECTION = re.compile(r"\b(" + "|".join(sorted(LOWER_WORDS, key=len, reverse=True)) + r")\b")
+KAZAKH_AFTER = {"қысқа": "max", "дейін": "max", "кем": "max", "аз": "max",
+                "ұзақ": "min", "артық": "min", "астам": "min", "көп": "min"}
+YEAR_WORDS = {"не старше": "from", "новее": "from", "после": "after", "позже": "after",
+              "since": "from", "after": "after", "from": "from", "с": "from",
+              "не позже": "to", "не новее": "to", "до": "before", "раньше": "before",
+              "старше": "before", "before": "before", "until": "before", "earlier than": "before"}
+YEAR_DIRECTION = re.compile(r"\b(" + "|".join(sorted(YEAR_WORDS, key=len, reverse=True)) + r")\b")
+DECADE = re.compile(r"(?<!\d)(\d{2}|\d{3}0)\s*-?\s*(?:х\b|ых\b|е\b|s\b|жылдар)")  # «90-жылдар»
+YEAR = re.compile(r"(?<!\d)(1[89]\d\d|20\d\d)(?!\d)")
+PERCENT = re.compile(r"(?<!\d)(\d{1,3})\s*%")
+
+
+def last_direction(text: str, pattern: re.Pattern, words: dict[str, str]) -> str | None:
+    found = pattern.findall(text)
+    return words[found[-1]] if found else None
+
+
+def numbers_in_query(query: str) -> dict[str, int]:
+    """Границы, которые код однозначно видит в запросе: {"max_minutes": 120, "year_from": 2021}."""
+    text = query.lower().replace("ё", "е")
+    found: dict[str, int] = {}
+    for m in DURATION.finditer(text):
+        number = m.group(1).replace(",", ".")
+        value = float(NUMBER_WORDS.get(number, number if number[0].isdigit() else 0))
+        value += 0.5 if m.group(2) else 0
+        unit = m.group(3)
+        minutes = round(value if unit.startswith(("мин", "min")) else value * 60)
+        before = last_direction(text[max(0, m.start() - 25):m.start()], DIRECTION, LOWER_WORDS)
+        tail = re.match(r"\s*\w*\s*(\w+)", text[m.end() - 2:] + " ")
+        after = KAZAKH_AFTER.get(re.sub(r"^(тан|тен|дан|ден|нан|нен)", "", tail.group(1))) \
+            if tail else None
+        side = after or before
+        if minutes and side:
+            found[f"{side}_minutes"] = minutes
+    decades = []
+    for m in DECADE.finditer(text):
+        start = int(m.group(1))
+        start = start if start >= 1000 else (1900 + start if start >= 30 else 2000 + start)
+        if start % 10 == 0:
+            decades.append((m.start(), m.end()))
+            found["year_from"], found["year_to"] = start, start + 9
+    for m in YEAR.finditer(text):
+        if any(a <= m.start() < b for a, b in decades):
+            continue
+        year = int(m.group(1))
+        side = last_direction(text[max(0, m.start() - 20):m.start()], YEAR_DIRECTION, YEAR_WORDS)
+        after = text[m.end():m.end() + 16]
+        if re.match(r"\s*\w*\s*(кейін)", after):
+            side = "after"
+        elif re.match(r"\s*\w*\s*(дейін)", after):
+            side = "before"
+        elif re.match(r"\s*\w*\s*(бастап)", after):
+            side = "from"
+        if side == "after":
+            found["year_from"] = year + 1
+        elif side == "from":
+            found["year_from"] = year
+        elif side == "before":
+            found["year_to"] = year - 1
+        elif side == "to":
+            found["year_to"] = year
+        else:  # один конкретный год: «2031 года»
+            found["year_from"] = found["year_to"] = year
+    for m in PERCENT.finditer(text):
+        side = last_direction(text[max(0, m.start() - 20):m.start()], DIRECTION, LOWER_WORDS)
+        if side:
+            found[f"{side}_rating"] = int(m.group(1))
+    return found
+
+
+def fix_numbers(filters: Filters, query: str) -> dict[str, int | None]:
+    """Числа модели, исправленные кодом, по группам: минуты / годы / рейтинг.
+
+    Код видит в запросе число с направлением — границы группы берутся у кода.
+    Не видит — остаются числа модели: число словами без направления она понимает лучше,
+    а условие, которое модель разобрала, код обязан применить (контракт R03 / R04).
+    """
+    found = numbers_in_query(query)
+    result: dict[str, int | None] = {}
+    for fields in (("min_minutes", "max_minutes"), ("year_from", "year_to"),
+                   ("min_rating", "max_rating")):
+        if any(f in found for f in fields):
+            result.update({f: found.get(f) for f in fields})
+    return result
+
+
+# --- Б: жанр — только если он назван в запросе ---
+# Основы слов по-русски, по-казахски и по-английски; «=» — английское слово целиком.
+# Опечатку прощаем: начало слова отличается от основы не больше чем на одну правку.
+GENRE_WORDS = {
+    "биография": ["биограф", "biograph", "biopic", "өмірбаян"],
+    "боевик": ["боевик", "боевич", "экшн", "экшен", "action"],
+    "военный": ["военн", "войн", "соғыс", "=war", "=wars"],
+    "детектив": ["детектив", "detectiv", "whodunit", "mystery"],
+    "документальный": ["документ", "documentar", "деректі"],
+    "драма": ["драм", "drama"],
+    "исторический": ["истор", "тарих", "histor"],
+    "комедия": ["комед", "комеди", "смешн", "смешное", "весел", "ржач", "күлкі", "comed", "funny"],
+    "криминал": ["кримин", "crime", "crimin", "гангстер", "бандит", "қылмыс"],
+    "мелодрама": ["мелодрам", "романтич", "любов", "romanc", "romant", "махаббат"],
+    "мультфильм": ["мульт", "анимац", "аниме", "cartoon", "animat", "anime"],
+    "мюзикл": ["мюзикл", "музыкал", "әуен", "musical"],
+    "приключения": ["приключ", "adventur", "шытырман"],
+    "семейный": ["семей", "семь", "отбасы", "famil", "=kids", "=kid", "детск", "детей",
+                 "ребен", "children", "балалар"],
+    "триллер": ["триллер", "thriller", "саспенс"],
+    "ужасы": ["ужас", "страш", "хоррор", "horror", "қорқын", "scary"],
+    "фантастика": ["фантастик", "научн", "sci-fi", "science"],
+    "фэнтези": ["фэнтез", "фентез", "фэнтэз", "fantasy"],
+}
+
+
+def genre_named(genre: str, query: str) -> bool:
+    words = [w.translate(KAZAKH_FOLD) for w in re.findall(r"[\w-]+", query.lower().replace("ё", "е"))]
+    for stem in GENRE_WORDS.get(genre, [genre[:5]]):
+        if stem.startswith("="):
+            if stem[1:] in words:
+                return True
+            continue
+        stem = stem.translate(KAZAKH_FOLD)
+        for word in words:
+            if word.startswith(stem) or (len(stem) >= 5 and len(word) >= len(stem)
+                                         and one_edit_apart(word[:len(stem)], stem)):
+                return True
+    return False
+
+
 def normalize_filters(filters: Filters, films: list[dict[str, Any]],
-                      query: str | None = None) -> Filters:
+                      query: str | None = None, numbers: bool = True,
+                      genre_check: bool = True) -> Filters:
     """Слово не из каталога = условия нет (kazakh / family не обнуляют подбор).
 
     С query код ещё проверяет язык: модель (особенно qwen) пишет страну как язык
@@ -294,12 +441,18 @@ def normalize_filters(filters: Filters, films: list[dict[str, Any]],
             return None, None
         return low, high
 
+    if query is not None and numbers:
+        filters = filters.model_copy(update=fix_numbers(filters, query))
     min_minutes, max_minutes = pair(positive(filters.min_minutes), positive(filters.max_minutes))
     year_from, year_to = pair(positive(filters.year_from), positive(filters.year_to))
     min_rating, max_rating = pair(percent(filters.min_rating), percent(filters.max_rating))
 
     exclude = keep(filters.exclude_genres, genres)
     must = keep(filters.must_genres, genres)
+    if query is not None and genre_check:
+        # жанр, которого нет в запросе, модель додумала («Inception» → фантастика)
+        exclude = [g for g in exclude or [] if genre_named(g, query)] or None
+        must = [g for g in must or [] if genre_named(g, query)] or None
     if must and exclude:
         # «комедия емес» модель иногда пишет и в must, и в exclude: «не» сильнее
         must = [g for g in must if g not in exclude] or None
@@ -387,8 +540,13 @@ def apply_filters(films: list[dict[str, Any]], filters: Filters) -> list[dict[st
 PROMPTS = hashlib.sha256((INSTRUCTIONS + FILTER_INSTRUCTIONS).encode()).hexdigest()[:8]
 
 
+# Версия проверок кода в каждой строке журнала: промпты те же, а разбор после модели другой —
+# без метки строки до и после правки А+Б (числа кодом, жанры по запросу) смешались бы.
+RULES = "числа+жанры-2"
+
+
 def config(effort: str) -> dict[str, Any]:
-    return {"effort": effort, "limit": LIMIT, "prompts": PROMPTS}
+    return {"effort": effort, "limit": LIMIT, "prompts": PROMPTS, "rules": RULES}
 
 
 def load_films(path: Path = FILMS_PATH) -> list[dict[str, Any]]:

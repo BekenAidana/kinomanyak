@@ -1,0 +1,17 @@
+[
+  {"query": "хочу комедию не длиннее полутора часов", "conditions": {"must_genres": ["комедия"], "max_minutes": 90}},
+  {"query": "военный фильм 60-х", "conditions": {"must_genres": ["военный"], "year_from": 1960, "year_to": 1969}},
+  {"query": "ужасы после 2010 года, но не мультфильм", "conditions": {"must_genres": ["ужасы"], "year_from": 2011, "exclude_genres": ["мультфильм"]}},
+  {"query": "детектив на французском", "conditions": {"must_genres": ["детектив"], "languages": ["французский"]}},
+  {"query": "триллер длиннее 2 часов", "conditions": {"must_genres": ["триллер"], "min_minutes": 120}},
+  {"query": "фантастика, снятая раньше 1990 года", "conditions": {"must_genres": ["фантастика"], "year_to": 1989}},
+  {"query": "мюзикл с рейтингом выше 90%", "conditions": {"must_genres": ["мюзикл"], "min_rating": 90}},
+  {"query": "тарихи фильм 2000 жылдан кейін", "conditions": {"must_genres": ["исторический"], "year_from": 2001}},
+  {"query": "отбасылық мультфильм, бір сағаттан ұзақ", "conditions": {"must_genres": ["семейный", "мультфильм"], "min_minutes": 60}},
+  {"query": "a crime drama from the 90s", "conditions": {"must_genres": ["криминал", "драма"], "year_from": 1990, "year_to": 1999}},
+  {"query": "family movie without cartoons, under 2 hours", "conditions": {"must_genres": ["семейный"], "exclude_genres": ["мультфильм"], "max_minutes": 120}},
+  {"query": "приключения на английском языке", "conditions": {"must_genres": ["приключения"], "languages": ["английский"]}},
+  {"query": "мелодрама не старше 2018 года", "conditions": {"must_genres": ["мелодрама"], "year_from": 2018}},
+  {"query": "боевичок 80х без ужасов", "conditions": {"must_genres": ["боевик"], "year_from": 1980, "year_to": 1989, "exclude_genres": ["ужасы"]}},
+  {"query": "кино, которое критики разнесли, только не комедия", "conditions": {"max_rating": 40, "exclude_genres": ["комедия"]}}
+]
