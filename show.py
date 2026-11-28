@@ -100,7 +100,8 @@ def compare(rows):
         if data is None:
             continue
         mine = [r for r in rows if key(r) == (model, variant, rules)]
-        line(model, f"{variant}/{'AB' if rules != 'v1' else 'v1'}", mine, *data)
+        short = {"v1": "v1", "числа+жанры-2": "AB", "числа+жанры+векторы": "ABV"}.get(rules, rules)
+        line(model, f"{variant}/{short}", mine, *data)
 
 
 def line(model, variant, mine, films, queries):

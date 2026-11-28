@@ -30,6 +30,12 @@ from pydantic import BaseModel, ValidationError
 # импорт здесь, а не в candidates: в свежем окружении он дорогой (компиляция),
 # а лимит автопроверки E02 (20 с) меряет только вызов candidates
 from sklearn.feature_extraction.text import TfidfVectorizer
+import numpy as np
+
+try:  # openai 3.x ходит через httpx2 — тот же клиент, без новой зависимости
+    import httpx2 as httpx
+except ImportError:  # pragma: no cover
+    import httpx
 
 load_dotenv()
 
@@ -43,6 +49,11 @@ PRICE = {"gpt-6-luna": (0.10, 0.50), "gpt-6-astra": (10.00, 50.00)}
 ROOT = Path(__file__).resolve().parent
 FILMS_PATH = ROOT / "films.json"
 FILMS_BIG_PATH = ROOT / "films_big.json"  # Epic: uv run kino.py --big "запрос"
+# векторы описаний films_big.json (uv run build_vectors.py); модель-эмбеддинг локально через Ollama
+VECTORS_PATH = ROOT / "films_big_vectors.npz"
+EMBED_MODEL = "bge-m3"
+EMBED_URL = LOCAL_URL.removesuffix("/v1") + "/api/embed"
+EMBED_TIMEOUT = 15  # секунд: первая загрузка модели дольше; не успела — отбор идёт только TF-IDF (E02: 20 с)
 JOURNAL = ROOT / "calls.jsonl"  # append-only журнал для show.py / сдачи
 MAX_PICKS = 3
 MAX_MUST_GENRES = 3  # больше обязательных жанров = модель перечислила словарь
@@ -545,7 +556,7 @@ PROMPTS = hashlib.sha256((INSTRUCTIONS + FILTER_INSTRUCTIONS).encode()).hexdiges
 
 # Версия проверок кода в каждой строке журнала: промпты те же, а разбор после модели другой —
 # без метки строки до и после правки А+Б (числа кодом, жанры по запросу) смешались бы.
-RULES = "числа+жанры-2"
+RULES = "числа+жанры+векторы"
 
 
 def config(effort: str) -> dict[str, Any]:
@@ -966,14 +977,21 @@ COUNTRY_WORDS = {
 }
 NEGATION = re.compile(r"(^|\s)(не|без|кроме|емес|жоқ|not|no|without|except)(\s|$)", re.IGNORECASE)
 _INDEX: dict = {}
+_VECTORS: dict = {}
+_QUERY_VECTORS: dict = {}
+
+
+def positive_text(query: str) -> str:
+    """Запрос без частей с отрицанием: «но не про космос» не должно поднимать фильмы про космос."""
+    parts = [p for p in re.split(r"[,;]|\bно\b|\bбірақ\b|\bbut\b", query)
+             if not NEGATION.search(p)]
+    return " ".join(parts) or query
 
 
 def search_text(query: str) -> str:
     """Текст для поиска: части запроса с отрицанием выкидываем («но не про космос»
     не должно поднимать фильмы про космос), казахские слова расширяем."""
-    parts = [p for p in re.split(r"[,;]|\bно\b|\bбірақ\b|\bbut\b", query)
-             if not NEGATION.search(p)]
-    text = " ".join(parts) or query
+    text = positive_text(query)
     words = re.findall(r"\w+", text.lower())
     extra = [ru for word in words for kk, ru in KAZAKH_WORDS.items() if word.startswith(kk)]
     extra += [country for word in words for stem, country in COUNTRY_WORDS.items()
@@ -1001,17 +1019,75 @@ def search_index(films: list[dict[str, Any]]):
     return _INDEX[key]
 
 
+def film_vectors() -> tuple[dict[str, int], Any] | None:
+    """Векторы описаний films_big.json по id (нормированы). Нет файла — None (только TF-IDF)."""
+    if "data" not in _VECTORS:
+        _VECTORS["data"] = None
+        if VECTORS_PATH.exists():
+            data = np.load(VECTORS_PATH)
+            matrix = data["vectors"].astype(np.float32)
+            matrix /= np.linalg.norm(matrix, axis=1, keepdims=True) + 1e-9
+            _VECTORS["data"] = ({str(i): n for n, i in enumerate(data["ids"])}, matrix)
+    return _VECTORS["data"]
+
+
+def embed(texts: list[str]):
+    """Векторы текстов от модели-эмбеддинга в Ollama (не языковая модель: текст она не пишет)."""
+    response = httpx.post(EMBED_URL, json={"model": EMBED_MODEL, "input": texts},
+                          timeout=EMBED_TIMEOUT)
+    response.raise_for_status()
+    vectors = np.array(response.json()["embeddings"], dtype=np.float32)
+    return vectors / (np.linalg.norm(vectors, axis=1, keepdims=True) + 1e-9)
+
+
+def query_vector(query: str):
+    """Вектор запроса (кеш). Нет Ollama / модели / не успела — None, и отбор идёт по TF-IDF."""
+    text = positive_text(query)
+    if text not in _QUERY_VECTORS:
+        try:
+            _QUERY_VECTORS[text] = embed([text])[0]
+        except Exception:  # noqa: BLE001 — запасной путь: TF-IDF, как без векторов
+            return None
+    return _QUERY_VECTORS[text]
+
+
 def candidates(query: str, films: list[dict[str, Any]], k: int = K,
                filters: Filters | None = None) -> list:
     """До k id без языковой модели: фильтры по полям (если даны) + поиск по описаниям.
 
+    Поиск — TF-IDF по символьным n-граммам; если для каталога есть векторы описаний
+    (films_big_vectors.npz) и модель-эмбеддинг в Ollama отвечает — ещё и по смыслу (косинус),
+    два порядка идут поочерёдно. Иначе — только TF-IDF.
     Порядок при равных оценках — порядок каталога (популярные фильмы раньше).
     """
     vectorizer, matrix = search_index(films)
     scores = (matrix @ vectorizer.transform([search_text(query)]).T).toarray().ravel()
     allowed = [i for i, f in enumerate(films) if filters is None or passes(f, filters)]
     allowed.sort(key=lambda i: -scores[i])  # sort стабильный: при равенстве — порядок каталога
+    meaning = vector_scores(query, films) if os.environ.get("KINO_VECTORS") != "0" else None
+    if meaning is not None:
+        # поочерёдно: 1-й по смыслу, 1-й по словам, 2-й по смыслу… — каждый способ приносит
+        # свои лучшие фильмы («выплакаться» — только смысл, «Inception» — только слова)
+        by_meaning = sorted(allowed, key=lambda i: -meaning[i])
+        allowed = list(dict.fromkeys(x for pair in zip(by_meaning, allowed) for x in pair))
     return [films[i]["id"] for i in allowed[:k]]
+
+
+def vector_scores(query: str, films: list[dict[str, Any]]):
+    """Косинус запроса с описанием каждого фильма; фильм без вектора — в конец. None — векторов нет."""
+    stored = film_vectors()
+    if stored is None:
+        return None
+    index, matrix = stored
+    rows = [index.get(str(f["id"])) for f in films]
+    if all(r is None for r in rows):  # чужой каталог (автопроверка) — в Ollama не ходим
+        return None
+    vector = query_vector(query)
+    if vector is None:
+        return None
+    present = matrix[[r for r in rows if r is not None]] @ vector
+    values = iter(present.tolist())
+    return [next(values) if r is not None else -2.0 for r in rows]
 
 
 def pick_big(client, model: str, query: str, films: list[dict[str, Any]],
