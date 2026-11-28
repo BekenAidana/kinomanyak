@@ -1,7 +1,7 @@
 """Legendary: разговор с ботом без Telegram (SPEC 15.2).
 
 Модель по-прежнему только выбирает фильмы (pick_big). Всё, что относится к разговору,
-делает код: склеивает уточнение с первым запросом, помнит показанные и исключённые фильмы
+делает код: задаёт уточняющий вопрос, помнит показанные и исключённые фильмы
 и убирает их из каталога ДО вызова модели — контракт pick_big не меняется.
 """
 
@@ -16,6 +16,10 @@ GREETING = ("Привет! Я подбираю фильмы из каталог�
             "например: «комедия до двух часов» или «қазақша тарихи кино».\n"
             "«ещё» — другие фильмы по тому же запросу; «уже смотрел Брат» — больше его не покажу; "
             "/new — начать заново.")
+
+CLARIFY_QUESTION = ("Уточните, что хочется посмотреть: жанр, настроение, длительность или фильм, "
+                    "на который похоже? Например: «комедия до двух часов».")
+NO_CONDITIONS = "Условия: нет"  # так pick_big печатает пустые условия (kino.describe)
 
 MORE_WORDS = {"еще", "тағы", "тагы", "more"}
 MORE_FILLER = {"давай", "пожалуйста", "please", "покажи", "варианты", "вариантов", "фильмы",
@@ -47,7 +51,6 @@ class Session:
         self.shown: set[str] = set()      # показаны в этом разговоре — «ещё» их не повторит
         self.excluded: set[str] = set()   # «уже смотрел» — до конца разговора
         self.last_query: str | None = None
-        self.pending: str | None = None   # запрос, на который бот задал уточняющий вопрос
 
     # --- разбор сообщения кодом ---
     def is_more(self, text: str) -> bool:
@@ -97,9 +100,6 @@ class Session:
         if notes and not rest:
             return "\n".join(notes)
         query = rest if notes else text
-        if self.pending:  # ответ на уточняющий вопрос
-            query = f"{self.pending} {query}"
-            self.pending = None
         answer = self.ask(query)
         return "\n".join(notes + [answer]) if notes else answer
 
@@ -115,11 +115,14 @@ class Session:
         except Exception as error:  # noqa: BLE001 — бот не падает (L-14)
             return f"Произошла ошибка, попробуйте ещё раз: {type(error).__name__}"
         self.last_query = query
-        if outcome == "clarify":
-            self.pending = query
+        printed = buffer.getvalue()
+        if outcome == "no_match" and not more and NO_CONDITIONS in printed.splitlines():
+            # L-6a: на 1510 фильмах «ничего» без единого условия = запрос не понят — спрашиваем;
+            # ответ на вопрос — новый запрос сам по себе (L-6): в этом запросе брать нечего
+            return CLARIFY_QUESTION
         if outcome == "ok":
             self.shown.update(str(i) for i in ids)
-        lines = [x for x in buffer.getvalue().splitlines() if not x.startswith("Модель ")]
+        lines = [x for x in printed.splitlines() if not x.startswith("Модель ")]
         reply = "\n".join(lines).strip()
         if outcome == "no_match" and more:
             reply = "Больше подходящих фильмов нет. " + reply

@@ -41,11 +41,11 @@ def make(*answers):
     return sess.Session(FILMS, flow=flow, client=None, model="m"), flow
 
 
-def test_clarify_then_answer_is_glued_to_first_query():  # L-6
+def test_answer_after_clarify_is_a_query_by_itself():  # L-6
     s, flow = make(("clarify", []), ("ok", ["f5"]))
     assert "жанр" in s.handle("посоветуй фильм")
     s.handle("комедию")
-    assert flow.calls[1][0] == "посоветуй фильм комедию"
+    assert flow.calls[1][0] == "комедию"  # без «посоветуй фильм» — в нём нечего брать
 
 
 def test_more_repeats_query_without_shown_films():  # L-7, L-9
@@ -132,3 +132,30 @@ def test_error_from_model_becomes_message():  # L-14
         raise RuntimeError("connection reset")
     s = sess.Session(FILMS, flow=broken, client=None, model="m")
     assert "ошибка" in s.handle("драма").lower()
+
+
+class PrintsConditions(FakeFlow):
+    """Как pick_big: перед ответом печатает «Условия: …»."""
+
+    def __init__(self, conditions, *answers):
+        super().__init__(*answers)
+        self.conditions = conditions
+
+    def __call__(self, client, model, query, films):
+        print(f"Условия: {self.conditions}")
+        return super().__call__(client, model, query, films)
+
+
+def test_no_match_without_conditions_becomes_question():  # L-6a
+    flow = PrintsConditions("нет", ("no_match", []), ("ok", ["f5"]))
+    s = sess.Session(FILMS, flow=flow, client=None, model="m")
+    reply = s.handle("Парам пам")
+    assert "уточните" in reply.lower() and "ничего не нашлось" not in reply.lower()
+    s.handle("комедию")
+    assert flow.calls[1][0] == "комедию"
+
+
+def test_no_match_with_conditions_stays_no_match():
+    flow = PrintsConditions("до 60 мин", ("no_match", []))
+    s = sess.Session(FILMS, flow=flow, client=None, model="m")
+    assert "ничего не нашлось" in s.handle("мультфильм до часа").lower()
