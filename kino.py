@@ -60,6 +60,9 @@ INSTRUCTIONS = """Ты помощник по выбору фильмов. Нуж
 3. В why коротко объясни, почему фильм подходит запросу (на языке запроса).
 4. Если в каталоге нет подходящих фильмов, status no_match, причина в reason, picks пустой.
 5. Не выдумывай фильмы и id, которых нет в каталоге.
+6. status clarify и один короткий уточняющий вопрос в reason (picks пустой) — ТОЛЬКО если в запросе
+нет ничего, по чему выбирать: ни жанра, ни условия, ни темы, ни настроения, ни фильма-образца
+(«посоветуй что-нибудь», «фильм», «что посмотреть?»). Если хоть что-то из этого есть — выбирай из каталога.
 
 Пример:
 <каталог>[{"id": "demo-7", "title": "Северный маяк", "year": 1999, "minutes": 95,
@@ -79,7 +82,7 @@ class PickItem(BaseModel):
 
 
 class Choice(BaseModel):
-    status: Literal["ok", "no_match"]
+    status: Literal["ok", "no_match", "clarify"]  # clarify — Legendary: уточняющий вопрос
     reason: str = ""
     picks: list[PickItem] = []
 
@@ -871,6 +874,11 @@ def choose(client, model: str, query: str, films: list[dict[str, Any]], effort: 
             **step)
         return outcome, []
 
+    if choice.status == "clarify":
+        # неясный запрос: один вопрос, ни одного фильма — даже если модель их приложила
+        print(choice.reason or "Уточните, что вам хочется посмотреть?")
+        log(model, journal_request, "clarify", started, completion, **step)
+        return "clarify", []
     if choice.status != "ok":
         print("Ничего не нашлось:", choice.reason or "no_match")
         log(model, journal_request, "no_match", started, completion, **step)
