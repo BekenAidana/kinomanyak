@@ -11,6 +11,7 @@ uv run pytest -q                          # все тесты, без сети �
 uv run kino.py "запрос"                   # Rare: films.json, облако + qwen
 uv run kino.py --big "запрос"             # Epic: films_big.json, 30 кандидатов
 uv run bot.py                             # Legendary: Telegram-бот на qwen (нужен TELEGRAM_BOT_TOKEN)
+ollama pull bge-m3 && uv run build_vectors.py   # векторы описаний для поиска по смыслу (без них — только TF-IDF)
 uv run filters_eval.py --local            # разбор условий против эталона, в журнал НЕ пишет
 uv run check.py --local --runs 5          # замер набора, ПИШЕТ calls.jsonl
 uv run show.py compare                    # таблицы для README из журнала
@@ -33,6 +34,8 @@ python3 -I "../[1] Киноманьяк/check/kino_check.py" .   # автопр�
    Ветка на уровень от `main`, PR, обычный merge. Коммит, push и merge — только по просьбе владельца проекта.
 7. **Секреты:** ключи только в `.env` (в `.gitignore`); в коде, тестах и журнале их нет.
 8. Локальная модель — `qwen3.5:4b` с `reasoning_effort="none"`: с рассуждениями вызов идёт минуты.
+9. Pre-commit-хук на время проверки прячет незакоммиченные файлы (stash). Пока идёт замер в журнал — не коммитить с хуком:
+   снять (`uvx pre-commit uninstall`), каждый коммит проверить `pytest` в копии (`git checkout-index -a --prefix=…`), вернуть хук.
 
 ## План Legendary
 
