@@ -87,17 +87,21 @@ def compare(rows):
     big = ((load_films(FILMS_BIG), json.loads(QUERIES_BIG.read_text(encoding="utf-8")))
            if FILMS_BIG.exists() and QUERIES_BIG.exists() else None)
 
-    print(f"{'модель':14}  {'вариант':7}  {'прогонов':>8}  {'пройдено':>13}  {'опечатки':>9}  "
+    print(f"{'модель':14}  {'вариант':9}  {'прогонов':>8}  {'пройдено':>13}  {'опечатки':>9}  "
           f"{'во всех':>8}  {'разбор=эталон':>13}  {'нарушения':>9}  {'отсёк код':>9}  "
           f"{'чужие id':>8}  {'вход ток.':>9}  {'сек/запрос':>10}  {'сек медиана':>11}  {'$/запрос':>9}  {'$ всего':>8}")
-    groups = sorted({(str(r.get("model")), r.get("variant") or "rare") for r in rows})
-    for model, variant in groups:
+    # rules: версия проверок кода (kino.RULES); строки до правки А+Б — «v1»
+    def key(r):
+        return str(r.get("model")), r.get("variant") or "rare", r.get("rules") or "v1"
+
+    groups = sorted({key(r) for r in rows})
+    for model, variant, rules in groups:
         data = small if variant == "rare" else big
         if data is None:
             continue
-        mine = [r for r in rows if str(r.get("model")) == model
-                and (r.get("variant") or "rare") == variant]
-        line(model, variant, mine, *data)
+        mine = [r for r in rows if key(r) == (model, variant, rules)]
+        short = {"v1": "v1", "числа+жанры-2": "AB", "числа+жанры+векторы": "ABV", "числа+жанры+векторы-2": "ABV2"}.get(rules, rules)
+        line(model, f"{variant}/{short}", mine, *data)
 
 
 def line(model, variant, mine, films, queries):
@@ -146,7 +150,7 @@ def line(model, variant, mine, films, queries):
     usd = sum(r.get("usd") or 0 for r in mine)
     parse = f"{same}/{len(reports)} {same / len(reports):.0%}" if reports else "—"
     typo_cell = f"{sum(typo)}/{len(typo)}" if typo else "—"
-    print(f"{model:14}  {variant:7}  {runs:>8}  {passed:>4}/{len(choice):<3} "
+    print(f"{model:14}  {variant:9}  {runs:>8}  {passed:>4}/{len(choice):<3} "
           f"{passed / len(choice):>4.0%}  {typo_cell:>9}  "
           f"{always:>3}/{len(per_query):<3} {parse:>14}  {real:>9}  {cut:>9}  {foreign:>8}  "
           f"{tokens:>9.0f}  {seconds:>10.1f}  {median:>11.1f}  {usd / len(choice):>9.5f}  {usd:>8.4f}")

@@ -27,7 +27,7 @@ from pathlib import Path
 import openai
 from openai import OpenAI
 
-from kino import (CLOUD_EFFORT, JOURNAL, LOCAL_MODEL, LOCAL_URL, MODEL, ROOT, K,
+from kino import (CLOUD_EFFORT, JOURNAL, LOCAL_MODEL, LOCAL_URL, MODEL, ROOT, RULES, K,
                   Filters, apply_filters, by_id, candidates, load_films, passes, pick,
                   pick_big, pick_whole)
 
@@ -109,7 +109,9 @@ def recall(items, films) -> None:
     if JOURNAL_NOTE.exists():
         for line in JOURNAL_NOTE.read_text(encoding="utf-8").splitlines():
             row = json.loads(line) if line.strip() else {}
-            if row.get("step") == "filters" and row.get("variant") == "big":
+            # только текущая версия проверок кода (kino.RULES): старые строки — до правки А+Б
+            if (row.get("step") == "filters" and row.get("variant") == "big"
+                    and row.get("rules") == RULES):
                 query = row["request"].removeprefix("<запрос>").removesuffix("</запрос>")
                 model_filters.setdefault(query, []).append(row.get("filters", {}))
 
@@ -193,6 +195,8 @@ def run_set(client, model, effort, items, films, flow=pick) -> None:
             if not line.strip():
                 continue
             row = json.loads(line)
+            if row.get("model") != model:
+                continue  # строки другой модели, если параллельно идёт второй прогон
             rejected_total += len(row.get("rejected") or [])
             cut += len(row.get("violations") or [])
             if row.get("step") == "filters" and "filters" in row:

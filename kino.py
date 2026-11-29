@@ -30,6 +30,12 @@ from pydantic import BaseModel, ValidationError
 # импорт здесь, а не в candidates: в свежем окружении он дорогой (компиляция),
 # а лимит автопроверки E02 (20 с) меряет только вызов candidates
 from sklearn.feature_extraction.text import TfidfVectorizer
+import numpy as np
+
+try:  # openai 3.x ходит через httpx2 — тот же клиент, без новой зависимости
+    import httpx2 as httpx
+except ImportError:  # pragma: no cover
+    import httpx
 
 load_dotenv()
 
@@ -43,6 +49,11 @@ PRICE = {"gpt-6-luna": (0.10, 0.50), "gpt-6-astra": (10.00, 50.00)}
 ROOT = Path(__file__).resolve().parent
 FILMS_PATH = ROOT / "films.json"
 FILMS_BIG_PATH = ROOT / "films_big.json"  # Epic: uv run kino.py --big "запрос"
+# векторы описаний films_big.json (uv run build_vectors.py); модель-эмбеддинг локально через Ollama
+VECTORS_PATH = ROOT / "films_big_vectors.npz"
+EMBED_MODEL = "bge-m3"
+EMBED_URL = LOCAL_URL.removesuffix("/v1") + "/api/embed"
+EMBED_TIMEOUT = 15  # секунд: первая загрузка модели дольше; не успела — отбор идёт только TF-IDF (E02: 20 с)
 JOURNAL = ROOT / "calls.jsonl"  # append-only журнал для show.py / сдачи
 MAX_PICKS = 3
 MAX_MUST_GENRES = 3  # больше обязательных жанров = модель перечислила словарь
@@ -60,6 +71,9 @@ INSTRUCTIONS = """Ты помощник по выбору фильмов. Нуж
 3. В why коротко объясни, почему фильм подходит запросу (на языке запроса).
 4. Если в каталоге нет подходящих фильмов, status no_match, причина в reason, picks пустой.
 5. Не выдумывай фильмы и id, которых нет в каталоге.
+6. status clarify и один короткий уточняющий вопрос в reason (picks пустой) — ТОЛЬКО если в запросе
+нет ничего, по чему выбирать: ни жанра, ни условия, ни темы, ни настроения, ни фильма-образца
+(«посоветуй что-нибудь», «фильм», «что посмотреть?»). Если хоть что-то из этого есть — выбирай из каталога.
 
 Пример:
 <каталог>[{"id": "demo-7", "title": "Северный маяк", "year": 1999, "minutes": 95,
@@ -79,7 +93,7 @@ class PickItem(BaseModel):
 
 
 class Choice(BaseModel):
-    status: Literal["ok", "no_match"]
+    status: Literal["ok", "no_match", "clarify"]  # clarify — Legendary: уточняющий вопрос
     reason: str = ""
     picks: list[PickItem] = []
 
@@ -263,8 +277,157 @@ def language_evidence(language: str, query: str, quote: str | None) -> bool:
     return bool(quote and quote_proves(language, query, quote)) or language_named(language, query)
 
 
+# --- А: числа и направления разбирает код ---
+# «до двух часов», «после 2020», «90-х», «ниже 50%» пишутся однозначно, а маленькая модель
+# путает направление («после 2020» → year_to 2020). Если код нашёл число с направлением —
+# верим коду; если в запросе нет ни одного числа этой группы — число модели выдумано.
+NUMBER_WORDS = {"полтора": 1.5, "полутора": 1.5, "одного": 1, "один": 1, "двух": 2, "два": 2,
+                "трех": 3, "три": 3, "четырех": 4, "бір жарым": 1.5, "екі жарым": 2.5,
+                "бір": 1, "екі": 2, "үш": 3, "one": 1, "two": 2, "three": 3}
+DURATION = re.compile(
+    r"(?<![\w.,])(\d+(?:[.,]\d)?|" + "|".join(sorted(NUMBER_WORDS, key=len, reverse=True))
+    + r")(\s+с\s+половиной)?\s*(минут\w*|мин\b|min\w*|час\w*|ч\b|hours?\b|сағат\w*)")
+# «не …» стоит раньше простых слов: «не меньше» — это min, а не max
+LOWER_WORDS = {"не короче": "min", "не меньше": "min", "не дольше": "max", "не длиннее": "max",
+               "не больше": "max", "не выше": "max", "не ниже": "min", "до": "max",
+               "меньше": "max", "короче": "max", "under": "max", "less": "max",
+               "shorter": "max", "within": "max", "up to": "max", "below": "max", "ниже": "max",
+               "максимум": "max", "от": "min", "больше": "min", "длиннее": "min",
+               "дольше": "min", "over": "min", "more": "min", "longer": "min",
+               "at least": "min", "above": "min", "выше": "min", "минимум": "min"}
+DIRECTION = re.compile(r"\b(" + "|".join(sorted(LOWER_WORDS, key=len, reverse=True)) + r")\b")
+KAZAKH_AFTER = {"қысқа": "max", "дейін": "max", "кем": "max", "аз": "max",
+                "ұзақ": "min", "артық": "min", "астам": "min", "көп": "min"}
+YEAR_WORDS = {"не старше": "from", "новее": "from", "после": "after", "позже": "after",
+              "since": "from", "after": "after", "from": "from", "с": "from",
+              "не позже": "to", "не новее": "to", "до": "before", "раньше": "before",
+              "старше": "before", "before": "before", "until": "before", "earlier than": "before"}
+YEAR_DIRECTION = re.compile(r"\b(" + "|".join(sorted(YEAR_WORDS, key=len, reverse=True)) + r")\b")
+DECADE = re.compile(r"(?<!\d)(\d{2}|\d{3}0)\s*-?\s*(?:х\b|ых\b|е\b|s\b|жылдар)")  # «90-жылдар»
+YEAR = re.compile(r"(?<!\d)(1[89]\d\d|20\d\d)(?!\d)")
+PERCENT = re.compile(r"(?<!\d)(\d{1,3})\s*%")
+
+
+def last_direction(text: str, pattern: re.Pattern, words: dict[str, str]) -> str | None:
+    found = pattern.findall(text)
+    return words[found[-1]] if found else None
+
+
+def numbers_in_query(query: str) -> dict[str, int]:
+    """Границы, которые код однозначно видит в запросе: {"max_minutes": 120, "year_from": 2021}."""
+    text = query.lower().replace("ё", "е")
+    found: dict[str, int] = {}
+    for m in DURATION.finditer(text):
+        number = m.group(1).replace(",", ".")
+        value = float(NUMBER_WORDS.get(number, number if number[0].isdigit() else 0))
+        value += 0.5 if m.group(2) else 0
+        unit = m.group(3)
+        minutes = round(value if unit.startswith(("мин", "min")) else value * 60)
+        before = last_direction(text[max(0, m.start() - 25):m.start()], DIRECTION, LOWER_WORDS)
+        tail = re.match(r"\s*\w*\s*(\w+)", text[m.end() - 2:] + " ")
+        after = KAZAKH_AFTER.get(re.sub(r"^(тан|тен|дан|ден|нан|нен)", "", tail.group(1))) \
+            if tail else None
+        side = after or before
+        if minutes and side:
+            found[f"{side}_minutes"] = minutes
+    decades = []
+    for m in DECADE.finditer(text):
+        start = int(m.group(1))
+        start = start if start >= 1000 else (1900 + start if start >= 30 else 2000 + start)
+        if start % 10 == 0:
+            decades.append((m.start(), m.end()))
+            found["year_from"], found["year_to"] = start, start + 9
+    for m in YEAR.finditer(text):
+        if any(a <= m.start() < b for a, b in decades):
+            continue
+        year = int(m.group(1))
+        side = last_direction(text[max(0, m.start() - 20):m.start()], YEAR_DIRECTION, YEAR_WORDS)
+        after = text[m.end():m.end() + 16]
+        if re.match(r"\s*\w*\s*(кейін)", after):
+            side = "after"
+        elif re.match(r"\s*\w*\s*(дейін)", after):
+            side = "before"
+        elif re.match(r"\s*\w*\s*(бастап)", after):
+            side = "from"
+        if side == "after":
+            found["year_from"] = year + 1
+        elif side == "from":
+            found["year_from"] = year
+        elif side == "before":
+            found["year_to"] = year - 1
+        elif side == "to":
+            found["year_to"] = year
+        else:  # один конкретный год: «2031 года»
+            found["year_from"] = found["year_to"] = year
+    for m in PERCENT.finditer(text):
+        side = last_direction(text[max(0, m.start() - 20):m.start()], DIRECTION, LOWER_WORDS)
+        if side:
+            found[f"{side}_rating"] = int(m.group(1))
+    return found
+
+
+def fix_numbers(filters: Filters, query: str) -> dict[str, int | None]:
+    """Числа модели, исправленные кодом, по группам: минуты / годы / рейтинг.
+
+    Код только ИСПРАВЛЯЕТ группу, которую поставила модель: видит в запросе число с направлением —
+    границы группы берутся у кода («после 2020» → year_from 2021, а не year_to 2020).
+    Модель группу не ставила — код её не добавляет (контракт S09 / S18: без условий в промпт идёт
+    весь каталог). Код не видит числа — остаются числа модели (контракт R03 / R04).
+    """
+    found = numbers_in_query(query)
+    result: dict[str, int | None] = {}
+    for fields in (("min_minutes", "max_minutes"), ("year_from", "year_to"),
+                   ("min_rating", "max_rating")):
+        model_set = any(getattr(filters, f) is not None for f in fields)
+        if model_set and any(f in found for f in fields):
+            result.update({f: found.get(f) for f in fields})
+    return result
+
+
+# --- Б: жанр — только если он назван в запросе ---
+# Основы слов по-русски, по-казахски и по-английски; «=» — английское слово целиком.
+# Опечатку прощаем: начало слова отличается от основы не больше чем на одну правку.
+GENRE_WORDS = {
+    "биография": ["биограф", "biograph", "biopic", "өмірбаян"],
+    "боевик": ["боевик", "боевич", "экшн", "экшен", "action"],
+    "военный": ["военн", "войн", "соғыс", "=war", "=wars"],
+    "детектив": ["детектив", "detectiv", "whodunit", "mystery"],
+    "документальный": ["документ", "documentar", "деректі"],
+    "драма": ["драм", "drama"],
+    "исторический": ["истор", "тарих", "histor"],
+    "комедия": ["комед", "комеди", "смешн", "смешное", "весел", "ржач", "күлкі", "comed", "funny"],
+    "криминал": ["кримин", "crime", "crimin", "гангстер", "бандит", "қылмыс"],
+    "мелодрама": ["мелодрам", "романтич", "любов", "romanc", "romant", "махаббат"],
+    "мультфильм": ["мульт", "анимац", "аниме", "cartoon", "animat", "anime"],
+    "мюзикл": ["мюзикл", "музыкал", "әуен", "musical"],
+    "приключения": ["приключ", "adventur", "шытырман"],
+    "семейный": ["семей", "семь", "отбасы", "famil", "=kids", "=kid", "детск", "детей",
+                 "ребен", "children", "балалар"],
+    "триллер": ["триллер", "thriller", "саспенс"],
+    "ужасы": ["ужас", "страш", "хоррор", "horror", "қорқын", "scary"],
+    "фантастика": ["фантастик", "научн", "sci-fi", "science"],
+    "фэнтези": ["фэнтез", "фентез", "фэнтэз", "fantasy"],
+}
+
+
+def genre_named(genre: str, query: str) -> bool:
+    words = [w.translate(KAZAKH_FOLD) for w in re.findall(r"[\w-]+", query.lower().replace("ё", "е"))]
+    for stem in GENRE_WORDS.get(genre, [genre[:5]]):
+        if stem.startswith("="):
+            if stem[1:] in words:
+                return True
+            continue
+        stem = stem.translate(KAZAKH_FOLD)
+        for word in words:
+            if word.startswith(stem) or (len(stem) >= 5 and len(word) >= len(stem)
+                                         and one_edit_apart(word[:len(stem)], stem)):
+                return True
+    return False
+
+
 def normalize_filters(filters: Filters, films: list[dict[str, Any]],
-                      query: str | None = None) -> Filters:
+                      query: str | None = None, numbers: bool = True,
+                      genre_check: bool = True) -> Filters:
     """Слово не из каталога = условия нет (kazakh / family не обнуляют подбор).
 
     С query код ещё проверяет язык: модель (особенно qwen) пишет страну как язык
@@ -294,12 +457,18 @@ def normalize_filters(filters: Filters, films: list[dict[str, Any]],
             return None, None
         return low, high
 
+    if query is not None and numbers:
+        filters = filters.model_copy(update=fix_numbers(filters, query))
     min_minutes, max_minutes = pair(positive(filters.min_minutes), positive(filters.max_minutes))
     year_from, year_to = pair(positive(filters.year_from), positive(filters.year_to))
     min_rating, max_rating = pair(percent(filters.min_rating), percent(filters.max_rating))
 
     exclude = keep(filters.exclude_genres, genres)
     must = keep(filters.must_genres, genres)
+    if query is not None and genre_check:
+        # жанр, которого нет в запросе, модель додумала («Inception» → фантастика)
+        exclude = [g for g in exclude or [] if genre_named(g, query)] or None
+        must = [g for g in must or [] if genre_named(g, query)] or None
     if must and exclude:
         # «комедия емес» модель иногда пишет и в must, и в exclude: «не» сильнее
         must = [g for g in must if g not in exclude] or None
@@ -387,8 +556,13 @@ def apply_filters(films: list[dict[str, Any]], filters: Filters) -> list[dict[st
 PROMPTS = hashlib.sha256((INSTRUCTIONS + FILTER_INSTRUCTIONS).encode()).hexdigest()[:8]
 
 
+# Версия проверок кода в каждой строке журнала: промпты те же, а разбор после модели другой —
+# без метки строки до и после правки А+Б (числа кодом, жанры по запросу) смешались бы.
+RULES = "числа+жанры+векторы-2"
+
+
 def config(effort: str) -> dict[str, Any]:
-    return {"effort": effort, "limit": LIMIT, "prompts": PROMPTS}
+    return {"effort": effort, "limit": LIMIT, "prompts": PROMPTS, "rules": RULES}
 
 
 def load_films(path: Path = FILMS_PATH) -> list[dict[str, Any]]:
@@ -713,6 +887,11 @@ def choose(client, model: str, query: str, films: list[dict[str, Any]], effort: 
             **step)
         return outcome, []
 
+    if choice.status == "clarify":
+        # неясный запрос: один вопрос, ни одного фильма — даже если модель их приложила
+        print(choice.reason or "Уточните, что вам хочется посмотреть?")
+        log(model, journal_request, "clarify", started, completion, **step)
+        return "clarify", []
     if choice.status != "ok":
         print("Ничего не нашлось:", choice.reason or "no_match")
         log(model, journal_request, "no_match", started, completion, **step)
@@ -800,14 +979,21 @@ COUNTRY_WORDS = {
 }
 NEGATION = re.compile(r"(^|\s)(не|без|кроме|емес|жоқ|not|no|without|except)(\s|$)", re.IGNORECASE)
 _INDEX: dict = {}
+_VECTORS: dict = {}
+_QUERY_VECTORS: dict = {}
+
+
+def positive_text(query: str) -> str:
+    """Запрос без частей с отрицанием: «но не про космос» не должно поднимать фильмы про космос."""
+    parts = [p for p in re.split(r"[,;]|\bно\b|\bбірақ\b|\bbut\b", query)
+             if not NEGATION.search(p)]
+    return " ".join(parts) or query
 
 
 def search_text(query: str) -> str:
     """Текст для поиска: части запроса с отрицанием выкидываем («но не про космос»
     не должно поднимать фильмы про космос), казахские слова расширяем."""
-    parts = [p for p in re.split(r"[,;]|\bно\b|\bбірақ\b|\bbut\b", query)
-             if not NEGATION.search(p)]
-    text = " ".join(parts) or query
+    text = positive_text(query)
     words = re.findall(r"\w+", text.lower())
     extra = [ru for word in words for kk, ru in KAZAKH_WORDS.items() if word.startswith(kk)]
     extra += [country for word in words for stem, country in COUNTRY_WORDS.items()
@@ -835,17 +1021,75 @@ def search_index(films: list[dict[str, Any]]):
     return _INDEX[key]
 
 
+def film_vectors() -> tuple[dict[str, int], Any] | None:
+    """Векторы описаний films_big.json по id (нормированы). Нет файла — None (только TF-IDF)."""
+    if "data" not in _VECTORS:
+        _VECTORS["data"] = None
+        if VECTORS_PATH.exists():
+            data = np.load(VECTORS_PATH)
+            matrix = data["vectors"].astype(np.float32)
+            matrix /= np.linalg.norm(matrix, axis=1, keepdims=True) + 1e-9
+            _VECTORS["data"] = ({str(i): n for n, i in enumerate(data["ids"])}, matrix)
+    return _VECTORS["data"]
+
+
+def embed(texts: list[str]):
+    """Векторы текстов от модели-эмбеддинга в Ollama (не языковая модель: текст она не пишет)."""
+    response = httpx.post(EMBED_URL, json={"model": EMBED_MODEL, "input": texts},
+                          timeout=EMBED_TIMEOUT)
+    response.raise_for_status()
+    vectors = np.array(response.json()["embeddings"], dtype=np.float32)
+    return vectors / (np.linalg.norm(vectors, axis=1, keepdims=True) + 1e-9)
+
+
+def query_vector(query: str):
+    """Вектор запроса (кеш). Нет Ollama / модели / не успела — None, и отбор идёт по TF-IDF."""
+    text = positive_text(query)
+    if text not in _QUERY_VECTORS:
+        try:
+            _QUERY_VECTORS[text] = embed([text])[0]
+        except Exception:  # noqa: BLE001 — запасной путь: TF-IDF, как без векторов
+            return None
+    return _QUERY_VECTORS[text]
+
+
 def candidates(query: str, films: list[dict[str, Any]], k: int = K,
                filters: Filters | None = None) -> list:
     """До k id без языковой модели: фильтры по полям (если даны) + поиск по описаниям.
 
+    Поиск — TF-IDF по символьным n-граммам; если для каталога есть векторы описаний
+    (films_big_vectors.npz) и модель-эмбеддинг в Ollama отвечает — ещё и по смыслу (косинус),
+    два порядка идут поочерёдно. Иначе — только TF-IDF.
     Порядок при равных оценках — порядок каталога (популярные фильмы раньше).
     """
     vectorizer, matrix = search_index(films)
     scores = (matrix @ vectorizer.transform([search_text(query)]).T).toarray().ravel()
     allowed = [i for i, f in enumerate(films) if filters is None or passes(f, filters)]
     allowed.sort(key=lambda i: -scores[i])  # sort стабильный: при равенстве — порядок каталога
+    meaning = vector_scores(query, films) if os.environ.get("KINO_VECTORS") != "0" else None
+    if meaning is not None:
+        # поочерёдно: 1-й по смыслу, 1-й по словам, 2-й по смыслу… — каждый способ приносит
+        # свои лучшие фильмы («выплакаться» — только смысл, «Inception» — только слова)
+        by_meaning = sorted(allowed, key=lambda i: -meaning[i])
+        allowed = list(dict.fromkeys(x for pair in zip(by_meaning, allowed) for x in pair))
     return [films[i]["id"] for i in allowed[:k]]
+
+
+def vector_scores(query: str, films: list[dict[str, Any]]):
+    """Косинус запроса с описанием каждого фильма; фильм без вектора — в конец. None — векторов нет."""
+    stored = film_vectors()
+    if stored is None:
+        return None
+    index, matrix = stored
+    rows = [index.get(str(f["id"])) for f in films]
+    if all(r is None for r in rows):  # чужой каталог (автопроверка) — в Ollama не ходим
+        return None
+    vector = query_vector(query)
+    if vector is None:
+        return None
+    present = matrix[[r for r in rows if r is not None]] @ vector
+    values = iter(present.tolist())
+    return [next(values) if r is not None else -2.0 for r in rows]
 
 
 def pick_big(client, model: str, query: str, films: list[dict[str, Any]],
