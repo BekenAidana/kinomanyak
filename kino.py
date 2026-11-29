@@ -369,15 +369,17 @@ def numbers_in_query(query: str) -> dict[str, int]:
 def fix_numbers(filters: Filters, query: str) -> dict[str, int | None]:
     """Числа модели, исправленные кодом, по группам: минуты / годы / рейтинг.
 
-    Код видит в запросе число с направлением — границы группы берутся у кода.
-    Не видит — остаются числа модели: число словами без направления она понимает лучше,
-    а условие, которое модель разобрала, код обязан применить (контракт R03 / R04).
+    Код только ИСПРАВЛЯЕТ группу, которую поставила модель: видит в запросе число с направлением —
+    границы группы берутся у кода («после 2020» → year_from 2021, а не year_to 2020).
+    Модель группу не ставила — код её не добавляет (контракт S09 / S18: без условий в промпт идёт
+    весь каталог). Код не видит числа — остаются числа модели (контракт R03 / R04).
     """
     found = numbers_in_query(query)
     result: dict[str, int | None] = {}
     for fields in (("min_minutes", "max_minutes"), ("year_from", "year_to"),
                    ("min_rating", "max_rating")):
-        if any(f in found for f in fields):
+        model_set = any(getattr(filters, f) is not None for f in fields)
+        if model_set and any(f in found for f in fields):
             result.update({f: found.get(f) for f in fields})
     return result
 
@@ -556,7 +558,7 @@ PROMPTS = hashlib.sha256((INSTRUCTIONS + FILTER_INSTRUCTIONS).encode()).hexdiges
 
 # Версия проверок кода в каждой строке журнала: промпты те же, а разбор после модели другой —
 # без метки строки до и после правки А+Б (числа кодом, жанры по запросу) смешались бы.
-RULES = "числа+жанры+векторы"
+RULES = "числа+жанры+векторы-2"
 
 
 def config(effort: str) -> dict[str, Any]:

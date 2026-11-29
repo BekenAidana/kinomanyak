@@ -100,7 +100,7 @@ def compare(rows):
         if data is None:
             continue
         mine = [r for r in rows if key(r) == (model, variant, rules)]
-        short = {"v1": "v1", "числа+жанры-2": "AB", "числа+жанры+векторы": "ABV"}.get(rules, rules)
+        short = {"v1": "v1", "числа+жанры-2": "AB", "числа+жанры+векторы": "ABV", "числа+жанры+векторы-2": "ABV2"}.get(rules, rules)
         line(model, f"{variant}/{short}", mine, *data)
 
 

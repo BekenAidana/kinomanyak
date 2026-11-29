@@ -131,3 +131,17 @@ def test_gold_conditions_survive_both_checks():
             got = fixed.model_dump(exclude_none=True)
             got.pop("languages", None)
             assert got == {k: v for k, v in truth.items() if k != "languages"}, item["query"]
+
+
+def test_code_does_not_add_a_group_the_model_did_not_set():
+    # автопроверка S09 / S18: модель условий не вернула — код их не добавляет, в промпт идёт весь каталог;
+    # правило А исправляет числа модели, а не ставит условия за неё
+    fixed = kino.normalize_filters(kino.Filters(), films(),
+                                   "что посмотреть с мамой на казахском, до двух часов")
+    assert (fixed.max_minutes, fixed.min_minutes, fixed.year_from, fixed.year_to) == (None,) * 4
+
+
+def test_code_fixes_only_groups_the_model_set():
+    model = kino.Filters(year_to=2020)  # годы модель поставила (наоборот), минуты — нет
+    fixed = kino.normalize_filters(model, films(), "новое кино после 2020 года, до двух часов")
+    assert (fixed.year_from, fixed.year_to, fixed.max_minutes) == (2021, None, None)
