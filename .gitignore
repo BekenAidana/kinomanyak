@@ -7,3 +7,5 @@ __pycache__/
 .DS_Store
 .vscode/
 .cache/
+profiles.json
+profiles.json.tmp
